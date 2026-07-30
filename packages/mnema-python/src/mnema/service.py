@@ -12,6 +12,7 @@ import time
 from collections.abc import Callable, Sequence
 
 from mnema.backends import BackendQuery, VectorBackend, make_backend
+from mnema.backends.base import Edge, EdgeDirection
 from mnema.config import MnemaConfig, load_config
 from mnema.decay import DecayParams, combine, decay_score
 from mnema.embeddings import EmbeddingProvider, make_embedding
@@ -198,6 +199,48 @@ class MemoryService:
         """Delete every memory in a scope. Returns the count removed."""
         scope_val = self._scope(scope)
         return await self._backend.delete_by_scope(scope_val)
+
+    # --- graph ----------------------------------------------------------
+    async def link(
+        self, source_id: str, target_id: str, reason: str = ""
+    ) -> Edge:
+        """Create a directed edge from ``source_id`` to ``target_id``.
+
+        Both memory IDs must exist. Raises
+        :class:`~mnema.errors.MemoryNotFoundError` for the first missing ID.
+
+        Returns the persisted :class:`Edge` with the backend's timestamp.
+        """
+        src = await self._backend.get(source_id)
+        if src is None:
+            raise MemoryNotFoundError(source_id)
+        tgt = await self._backend.get(target_id)
+        if tgt is None:
+            raise MemoryNotFoundError(target_id)
+
+        await self._backend.add_edge(source_id, target_id, reason=reason)
+
+        # Retrieve the stored edge to return the backend's timestamp.
+        edges = await self._backend.get_edges(source_id, direction="forward")
+        for e in edges:
+            if e.target_id == target_id:
+                return e
+
+        # Fallback — should not happen after a successful add_edge.
+        return Edge(source_id=source_id, target_id=target_id, reason=reason)
+
+    async def unlink(self, source_id: str, target_id: str) -> bool:
+        """Remove the edge from ``source_id`` to ``target_id``.
+
+        Returns ``True`` if the edge existed and was removed.
+        """
+        return await self._backend.remove_edge(source_id, target_id)
+
+    async def get_edges(
+        self, memory_id: str, direction: EdgeDirection = "both"
+    ) -> list[Edge]:
+        """Return every edge incident to ``memory_id``, newest first."""
+        return await self._backend.get_edges(memory_id, direction=direction)
 
     async def list_scopes(self) -> dict[str, int]:
         return await self._backend.list_scopes()

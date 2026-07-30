@@ -127,6 +127,75 @@ class TestMutate:
         assert "user:x" not in scopes
 
 
+class TestGraph:
+    async def test_link_creates_edge(self, service):
+        a = await service.remember("memory A")
+        b = await service.remember("memory B")
+        edge = await service.link(a.id, b.id, reason="explicit link")
+        assert edge.source_id == a.id
+        assert edge.target_id == b.id
+        assert edge.reason == "explicit link"
+        assert edge.created_at > 0  # backend timestamp
+
+    async def test_link_idempotent(self, service):
+        a = await service.remember("memory A")
+        b = await service.remember("memory B")
+        await service.link(a.id, b.id)
+        await service.link(a.id, b.id)  # second call must not raise
+
+    async def test_link_missing_source_raises(self, service):
+        b = await service.remember("memory B")
+        with pytest.raises(MemoryNotFoundError):
+            await service.link("nonexistent", b.id)
+
+    async def test_link_missing_target_raises(self, service):
+        a = await service.remember("memory A")
+        with pytest.raises(MemoryNotFoundError):
+            await service.link(a.id, "nonexistent")
+
+    async def test_unlink_removes_edge(self, service):
+        a = await service.remember("memory A")
+        b = await service.remember("memory B")
+        await service.link(a.id, b.id)
+        assert await service.unlink(a.id, b.id) is True
+
+    async def test_unlink_idempotent(self, service):
+        a = await service.remember("memory A")
+        b = await service.remember("memory B")
+        await service.link(a.id, b.id)
+        await service.unlink(a.id, b.id)
+        assert await service.unlink(a.id, b.id) is False
+
+    async def test_get_edges_returns_edges(self, service):
+        a = await service.remember("memory A")
+        b = await service.remember("memory B")
+        c = await service.remember("memory C")
+        await service.link(a.id, b.id, reason="A→B")
+        await service.link(a.id, c.id, reason="A→C")
+        edges = await service.get_edges(a.id)
+        assert len(edges) == 2
+        reasons = {e.reason for e in edges}
+        assert reasons == {"A→B", "A→C"}
+
+    async def test_get_edges_direction_filter(self, service):
+        a = await service.remember("memory A")
+        b = await service.remember("memory B")
+        await service.link(a.id, b.id)
+        forward = await service.get_edges(a.id, direction="forward")
+        backward = await service.get_edges(b.id, direction="backward")
+        both = await service.get_edges(a.id, direction="both")
+        assert len(forward) == 1
+        assert forward[0].target_id == b.id
+        assert len(backward) == 1
+        assert backward[0].source_id == a.id
+        assert len(both) == 1
+
+    async def test_get_edges_empty_when_no_edges(self, service):
+        a = await service.remember("memory A")
+        edges = await service.get_edges(a.id)
+        assert edges == []
+
+
 class TestStatsAndScopes:
     async def test_stats(self, service):
         await service.remember("a", scope="user:x")

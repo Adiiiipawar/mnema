@@ -10,12 +10,16 @@ Public API:
 """
 
 from mnema._version import __version__
+from mnema.backends.base import Edge
 from mnema.config import MnemaConfig, load_config
+from mnema.graph import TraversalResult
 from mnema.models import Importance, Memory, MemoryRecord, Scope, SearchResult
 from mnema.service import MemoryService
 
 __all__ = [
     "__version__",
+    "Edge",
+    "TraversalResult",
     "MnemaConfig",
     "load_config",
     "Importance",
