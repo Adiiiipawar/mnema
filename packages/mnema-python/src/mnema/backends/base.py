@@ -16,8 +16,17 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
+from typing import Literal
 
 from mnema.models import MemoryRecord
+
+EdgeDirection = Literal["forward", "backward", "both"]
+"""Direction filter for edge queries.
+
+* ``"forward"``  — edges where ``source_id == memory_id``
+* ``"backward"`` — edges where ``target_id == memory_id``
+* ``"both"``     — edges in either direction
+"""
 
 
 @dataclass(frozen=True)
@@ -56,6 +65,23 @@ class BackendHit:
     record: MemoryRecord
     score: float
     keyword_score: float = 0.0
+
+
+@dataclass(frozen=True)
+class Edge:
+    """A directed, attributed edge between two memories.
+
+    Attributes:
+        source_id: The memory id of the source (origin) node.
+        target_id: The memory id of the target (destination) node.
+        reason: Free-text explanation of why the link exists.
+        created_at: Unix timestamp of when the edge was created.
+    """
+
+    source_id: str
+    target_id: str
+    reason: str = ""
+    created_at: float = 0.0
 
 
 class VectorBackend(ABC):
@@ -124,5 +150,43 @@ class VectorBackend(ABC):
         """Release resources. Default no-op; override when needed."""
         return None
 
+    @abstractmethod
+    async def add_edge(self, source_id: str, target_id: str, reason: str = "") -> None:
+        """Create a directed edge from ``source_id`` to ``target_id``.
 
-__all__ = ["BackendHit", "BackendQuery", "VectorBackend"]
+        Idempotent — calling a second time with the same (source, target) is
+        a no-op. This lets callers safely replay link operations.
+
+        Args:
+            source_id: The originating memory id.
+            target_id: The destination memory id.
+            reason: Optional free-text explanation (e.g. ``"explicit user link"``).
+        """
+
+    @abstractmethod
+    async def remove_edge(self, source_id: str, target_id: str) -> bool:
+        """Delete the edge from ``source_id`` to ``target_id``.
+
+        Returns:
+            ``True`` if the edge existed and was removed, ``False`` if it did
+            not exist (idempotent).
+        """
+
+    @abstractmethod
+    async def get_edges(
+        self, memory_id: str, direction: EdgeDirection = "both"
+    ) -> list[Edge]:
+        """Return every edge incident to ``memory_id``.
+
+        ``direction`` controls the set of returned edges:
+
+        * ``"forward"``  — outgoing edges where ``source_id == memory_id``
+        * ``"backward"`` — incoming edges where ``target_id == memory_id``
+        * ``"both"``     — all edges incident to ``memory_id`` (default)
+
+        Returns:
+            A list of :class:`Edge` instances, newest first.
+        """
+
+
+__all__ = ["BackendHit", "BackendQuery", "Edge", "VectorBackend"]
