@@ -14,12 +14,13 @@ from __future__ import annotations
 
 import asyncio
 import math
+import time
 from collections.abc import AsyncIterator, Sequence
 from typing import Any
 
 import anyio
 
-from mnema.backends.base import BackendHit, BackendQuery, VectorBackend
+from mnema.backends.base import BackendHit, BackendQuery, Edge, EdgeDirection, VectorBackend
 from mnema.config import MnemaConfig
 from mnema.errors import BackendInitError
 from mnema.models import MemoryRecord
@@ -66,6 +67,10 @@ class ChromaBackend(VectorBackend):
             self._collection = self._client.get_or_create_collection(
                 name=config.backend_collection,
                 metadata={"hnsw:space": "cosine"},
+            )
+            self._edges = self._client.get_or_create_collection(
+                name=f"{config.backend_collection}_edges",
+                embedding_function=None,
             )
         except Exception as exc:
             raise BackendInitError(f"Failed to initialize Chroma: {exc}") from exc
@@ -287,6 +292,71 @@ class ChromaBackend(VectorBackend):
             )
 
         await anyio.to_thread.run_sync(_do)
+
+    async def add_edge(self, source_id: str, target_id: str, reason: str = "") -> None:
+        def _do() -> None:
+            edge_id = f"{source_id}\u2192{target_id}"
+            self._edges.upsert(
+                ids=[edge_id],
+                documents=[""],
+                metadatas=[{
+                    "source_id": source_id,
+                    "target_id": target_id,
+                    "reason": reason,
+                    "created_at": time.time(),
+                }],
+            )
+
+        await anyio.to_thread.run_sync(_do)
+
+    async def remove_edge(self, source_id: str, target_id: str) -> bool:
+        def _do() -> bool:
+            edge_id = f"{source_id}\u2192{target_id}"
+            existing = self._edges.get(ids=[edge_id])
+            if not existing or not existing.get("ids"):
+                return False
+            self._edges.delete(ids=[edge_id])
+            return True
+
+        return await anyio.to_thread.run_sync(_do)
+
+    async def get_edges(
+        self, memory_id: str, direction: EdgeDirection = "both"
+    ) -> list[Edge]:
+        def _do() -> list[Edge]:
+            seen: set[tuple[str, str]] = set()
+            edges: list[Edge] = []
+            if direction in ("forward", "both"):
+                result = self._edges.get(where={"source_id": memory_id})
+                if result and result.get("metadatas"):
+                    for meta in result["metadatas"]:
+                        e = Edge(
+                            source_id=meta["source_id"],
+                            target_id=meta["target_id"],
+                            reason=meta.get("reason", ""),
+                            created_at=meta.get("created_at", 0.0),
+                        )
+                        seen.add((e.source_id, e.target_id))
+                        edges.append(e)
+            if direction in ("backward", "both"):
+                result = self._edges.get(where={"target_id": memory_id})
+                if result and result.get("metadatas"):
+                    for meta in result["metadatas"]:
+                        key = (meta["source_id"], meta["target_id"])
+                        if key in seen:
+                            continue
+                        edges.append(
+                            Edge(
+                                source_id=meta["source_id"],
+                                target_id=meta["target_id"],
+                                reason=meta.get("reason", ""),
+                                created_at=meta.get("created_at", 0.0),
+                            )
+                        )
+            edges.sort(key=lambda e: e.created_at, reverse=True)
+            return edges
+
+        return await anyio.to_thread.run_sync(_do)
 
 
 def _split(s: str) -> list[str]:

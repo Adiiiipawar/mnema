@@ -21,7 +21,7 @@ from collections.abc import AsyncIterator, Sequence
 
 import anyio
 
-from mnema.backends.base import BackendHit, BackendQuery, VectorBackend
+from mnema.backends.base import BackendHit, BackendQuery, Edge, EdgeDirection, VectorBackend
 from mnema.config import MnemaConfig
 from mnema.errors import BackendInitError
 from mnema.models import Importance, MemoryRecord
@@ -117,6 +117,23 @@ class SqliteVecBackend(VectorBackend):
         )
         c.execute("CREATE INDEX IF NOT EXISTS ix_memories_scope ON memories(scope)")
         c.execute("CREATE INDEX IF NOT EXISTS ix_memories_mnema_id ON memories(mnema_id)")
+        c.execute(
+            """
+            CREATE TABLE IF NOT EXISTS memory_edges (
+                source_id TEXT NOT NULL,
+                target_id TEXT NOT NULL,
+                reason TEXT NOT NULL DEFAULT '',
+                created_at REAL NOT NULL,
+                PRIMARY KEY (source_id, target_id)
+            )
+            """
+        )
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS ix_edges_source ON memory_edges(source_id)"
+        )
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS ix_edges_target ON memory_edges(target_id)"
+        )
         c.commit()
 
     # --- helpers --------------------------------------------------------
@@ -402,6 +419,53 @@ class SqliteVecBackend(VectorBackend):
                 )
 
         await self._run(_do)
+
+    async def add_edge(self, source_id: str, target_id: str, reason: str = "") -> None:
+        def _do() -> None:
+            with self._conn:
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO memory_edges (source_id, target_id, reason, created_at) VALUES (?, ?, ?, ?)",
+                    (source_id, target_id, reason, time.time()),
+                )
+
+        await self._run(_do)
+
+    async def remove_edge(self, source_id: str, target_id: str) -> bool:
+        def _do() -> bool:
+            with self._conn:
+                c = self._conn.execute(
+                    "DELETE FROM memory_edges WHERE source_id = ? AND target_id = ?",
+                    (source_id, target_id),
+                )
+                return c.rowcount > 0
+
+        return await self._run(_do)
+
+    async def get_edges(
+        self, memory_id: str, direction: EdgeDirection = "both"
+    ) -> list[Edge]:
+        def _do() -> list[Edge]:
+            if direction == "forward":
+                rows = self._conn.execute(
+                    "SELECT source_id, target_id, reason, created_at FROM memory_edges WHERE source_id = ? ORDER BY created_at DESC",
+                    (memory_id,),
+                ).fetchall()
+            elif direction == "backward":
+                rows = self._conn.execute(
+                    "SELECT source_id, target_id, reason, created_at FROM memory_edges WHERE target_id = ? ORDER BY created_at DESC",
+                    (memory_id,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT source_id, target_id, reason, created_at FROM memory_edges WHERE source_id = ? OR target_id = ? ORDER BY created_at DESC",
+                    (memory_id, memory_id),
+                ).fetchall()
+            return [
+                Edge(source_id=r[0], target_id=r[1], reason=r[2], created_at=r[3])
+                for r in rows
+            ]
+
+        return await self._run(_do)
 
     async def aclose(self) -> None:
         def _do() -> None:

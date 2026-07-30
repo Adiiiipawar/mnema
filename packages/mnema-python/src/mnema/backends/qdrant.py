@@ -21,7 +21,7 @@ from typing import Any
 
 import anyio
 
-from mnema.backends.base import BackendHit, BackendQuery, VectorBackend
+from mnema.backends.base import BackendHit, BackendQuery, Edge, EdgeDirection, VectorBackend
 from mnema.config import MnemaConfig
 from mnema.errors import BackendInitError
 from mnema.models import Importance, MemoryRecord
@@ -83,6 +83,28 @@ class QdrantBackend(VectorBackend):
                         )
                 except Exception:
                     # Already exists or not supported in local mode — safe to ignore.
+                    pass
+            # Edge collection for memory graph.
+            # ponytail: placeholder vector — never searched, only payload-filtered.
+            edge_col = f"{config.backend_collection}_edges"
+            if edge_col not in existing:
+                self._client.create_collection(
+                    collection_name=edge_col,
+                    vectors_config=qm.VectorParams(
+                        size=2,
+                        distance=qm.Distance.COSINE,
+                    ),
+                )
+            for field in ("source_id", "target_id"):
+                try:
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore")
+                        self._client.create_payload_index(
+                            collection_name=edge_col,
+                            field_name=field,
+                            field_schema=qm.PayloadSchemaType.KEYWORD,
+                        )
+                except Exception:
                     pass
         except BackendInitError:
             raise
@@ -354,6 +376,119 @@ class QdrantBackend(VectorBackend):
             )
 
         await anyio.to_thread.run_sync(_do)
+
+    async def add_edge(self, source_id: str, target_id: str, reason: str = "") -> None:
+        qm = self._qm
+        edge_col = f"{self._config.backend_collection}_edges"
+
+        def _do() -> None:
+            self._client.upsert(
+                collection_name=edge_col,
+                points=[
+                    qm.PointStruct(
+                        id=f"{source_id}\u2192{target_id}",
+                        vector=[0.0, 0.0],
+                        payload={
+                            "source_id": source_id,
+                            "target_id": target_id,
+                            "reason": reason,
+                            "created_at": time.time(),
+                        },
+                    )
+                ],
+            )
+
+        await anyio.to_thread.run_sync(_do)
+
+    async def remove_edge(self, source_id: str, target_id: str) -> bool:
+        qm = self._qm
+        edge_col = f"{self._config.backend_collection}_edges"
+        edge_id = f"{source_id}\u2192{target_id}"
+
+        def _do() -> bool:
+            try:
+                pts, _ = self._client.scroll(
+                    collection_name=edge_col,
+                    scroll_filter=qm.Filter(
+                        must=[qm.HasIdCondition(has_id=[edge_id])]
+                    ),
+                    limit=1,
+                    with_payload=False,
+                )
+                if not pts:
+                    return False
+                self._client.delete(
+                    collection_name=edge_col,
+                    points_selector=qm.PointIdsList(points=[edge_id]),
+                )
+                return True
+            except Exception:
+                return False
+
+        return await anyio.to_thread.run_sync(_do)
+
+    async def get_edges(
+        self, memory_id: str, direction: EdgeDirection = "both"
+    ) -> list[Edge]:
+        qm = self._qm
+        edge_col = f"{self._config.backend_collection}_edges"
+
+        def _do() -> list[Edge]:
+            seen: set[tuple[str, str]] = set()
+            edges: list[Edge] = []
+            if direction in ("forward", "both"):
+                pts, _ = self._client.scroll(
+                    collection_name=edge_col,
+                    scroll_filter=qm.Filter(
+                        must=[
+                            qm.FieldCondition(
+                                key="source_id",
+                                match=qm.MatchValue(value=memory_id),
+                            )
+                        ]
+                    ),
+                    with_payload=True,
+                    with_vectors=False,
+                )
+                for p in pts:
+                    e = Edge(
+                        source_id=p.payload["source_id"],
+                        target_id=p.payload["target_id"],
+                        reason=p.payload.get("reason", ""),
+                        created_at=p.payload.get("created_at", 0.0),
+                    )
+                    seen.add((e.source_id, e.target_id))
+                    edges.append(e)
+            if direction in ("backward", "both"):
+                pts, _ = self._client.scroll(
+                    collection_name=edge_col,
+                    scroll_filter=qm.Filter(
+                        must=[
+                            qm.FieldCondition(
+                                key="target_id",
+                                match=qm.MatchValue(value=memory_id),
+                            )
+                        ]
+                    ),
+                    with_payload=True,
+                    with_vectors=False,
+                )
+                for p in pts:
+                    key = (p.payload["source_id"], p.payload["target_id"])
+                    if key in seen:
+                        continue
+                    edges.append(
+                        Edge(
+                            source_id=p.payload["source_id"],
+                            target_id=p.payload["target_id"],
+                            reason=p.payload.get("reason", ""),
+                            created_at=p.payload.get("created_at", 0.0),
+                        )
+                    )
+            edges.sort(key=lambda e: e.created_at, reverse=True)
+            return edges
+
+        return await anyio.to_thread.run_sync(_do)
 
 
 def _keyword_overlap(record_tags: Sequence[str], query_tags: Sequence[str] | None) -> float:

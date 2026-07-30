@@ -16,7 +16,7 @@ import time
 from collections.abc import AsyncIterator, Sequence
 from typing import Any
 
-from mnema.backends.base import BackendHit, BackendQuery, VectorBackend
+from mnema.backends.base import BackendHit, BackendQuery, Edge, EdgeDirection, VectorBackend
 from mnema.config import MnemaConfig
 from mnema.errors import BackendInitError
 from mnema.models import Importance, MemoryRecord
@@ -80,6 +80,23 @@ class PgVectorBackend(VectorBackend):
             )
             await self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS ix_memories_scope ON memories(scope)"
+            )
+            await self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS memory_edges (
+                    source_id TEXT NOT NULL,
+                    target_id TEXT NOT NULL,
+                    reason TEXT NOT NULL DEFAULT '',
+                    created_at DOUBLE PRECISION NOT NULL,
+                    PRIMARY KEY (source_id, target_id)
+                )
+                """
+            )
+            await self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS ix_edges_source ON memory_edges(source_id)"
+            )
+            await self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS ix_edges_target ON memory_edges(target_id)"
             )
         except Exception as exc:
             raise BackendInitError(f"Failed to connect to Postgres: {exc}") from exc
@@ -301,6 +318,58 @@ class PgVectorBackend(VectorBackend):
             record.access_count + 1,
             record.id,
         )
+
+    async def add_edge(self, source_id: str, target_id: str, reason: str = "") -> None:
+        await self._ensure_connected()
+        await self._conn.execute(
+            """
+            INSERT INTO memory_edges (source_id, target_id, reason, created_at)
+            VALUES ($1, $2, $3, $4)
+            ON CONFLICT (source_id, target_id) DO NOTHING
+            """,
+            source_id,
+            target_id,
+            reason,
+            time.time(),
+        )
+
+    async def remove_edge(self, source_id: str, target_id: str) -> bool:
+        await self._ensure_connected()
+        result = await self._conn.execute(
+            "DELETE FROM memory_edges WHERE source_id = $1 AND target_id = $2",
+            source_id,
+            target_id,
+        )
+        return int(result.split()[-1]) > 0
+
+    async def get_edges(
+        self, memory_id: str, direction: EdgeDirection = "both"
+    ) -> list[Edge]:
+        await self._ensure_connected()
+        if direction == "forward":
+            rows = await self._conn.fetch(
+                "SELECT source_id, target_id, reason, created_at FROM memory_edges WHERE source_id = $1 ORDER BY created_at DESC",
+                memory_id,
+            )
+        elif direction == "backward":
+            rows = await self._conn.fetch(
+                "SELECT source_id, target_id, reason, created_at FROM memory_edges WHERE target_id = $1 ORDER BY created_at DESC",
+                memory_id,
+            )
+        else:
+            rows = await self._conn.fetch(
+                "SELECT source_id, target_id, reason, created_at FROM memory_edges WHERE source_id = $1 OR target_id = $1 ORDER BY created_at DESC",
+                memory_id,
+            )
+        return [
+            Edge(
+                source_id=r["source_id"],
+                target_id=r["target_id"],
+                reason=r["reason"],
+                created_at=r["created_at"],
+            )
+            for r in rows
+        ]
 
     async def aclose(self) -> None:
         if self._conn is not None:

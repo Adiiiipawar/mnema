@@ -20,7 +20,7 @@ from typing import Any
 import anyio
 import pyarrow as pa
 
-from mnema.backends.base import BackendHit, BackendQuery, VectorBackend
+from mnema.backends.base import BackendHit, BackendQuery, Edge, EdgeDirection, VectorBackend
 from mnema.config import MnemaConfig
 from mnema.errors import BackendInitError
 from mnema.models import Importance, MemoryRecord
@@ -76,6 +76,18 @@ class LanceDBBackend(VectorBackend):
                 ])
                 self._table = self._db.create_table(
                     tbl_name, schema=schema, mode="create"
+                )
+            try:
+                self._edges_table = self._db.open_table(f"{config.backend_collection}_edges")
+            except Exception:
+                edge_schema = pa.schema([
+                    pa.field("source_id", pa.string()),
+                    pa.field("target_id", pa.string()),
+                    pa.field("reason", pa.string()),
+                    pa.field("created_at", pa.float64()),
+                ])
+                self._edges_table = self._db.create_table(
+                    f"{config.backend_collection}_edges", schema=edge_schema, mode="create"
                 )
         except BackendInitError:
             raise
@@ -300,6 +312,73 @@ class LanceDBBackend(VectorBackend):
             )
 
         await anyio.to_thread.run_sync(_do)
+
+    async def add_edge(self, source_id: str, target_id: str, reason: str = "") -> None:
+        def _do() -> None:
+            self._edges_table.delete(
+                f"source_id = '{_esc(source_id)}'"
+                f" AND target_id = '{_esc(target_id)}'"
+            )
+            self._edges_table.add(
+                [
+                    {
+                        "source_id": source_id,
+                        "target_id": target_id,
+                        "reason": reason,
+                        "created_at": time.time(),
+                    }
+                ]
+            )
+
+        await anyio.to_thread.run_sync(_do)
+
+    async def remove_edge(self, source_id: str, target_id: str) -> bool:
+        def _do() -> bool:
+            existing = (
+                self._edges_table.search()
+                .where(
+                    f"source_id = '{_esc(source_id)}'"
+                    f" AND target_id = '{_esc(target_id)}'"
+                )
+                .limit(1)
+                .to_pandas()
+            )
+            if existing.empty:
+                return False
+            self._edges_table.delete(
+                f"source_id = '{_esc(source_id)}'"
+                f" AND target_id = '{_esc(target_id)}'"
+            )
+            return True
+
+        return await anyio.to_thread.run_sync(_do)
+
+    async def get_edges(
+        self, memory_id: str, direction: EdgeDirection = "both"
+    ) -> list[Edge]:
+        def _do() -> list[Edge]:
+            cond: list[str] = []
+            if direction in ("forward", "both"):
+                cond.append(f"source_id = '{_esc(memory_id)}'")
+            if direction in ("backward", "both"):
+                cond.append(f"target_id = '{_esc(memory_id)}'")
+            where = " OR ".join(cond)
+            df = self._edges_table.search().where(where).to_pandas()
+            if df.empty:
+                return []
+            edges = [
+                Edge(
+                    source_id=row["source_id"],
+                    target_id=row["target_id"],
+                    reason=row.get("reason", ""),
+                    created_at=row.get("created_at", 0.0),
+                )
+                for _, row in df.iterrows()
+            ]
+            edges.sort(key=lambda e: e.created_at, reverse=True)
+            return edges
+
+        return await anyio.to_thread.run_sync(_do)
 
     async def aclose(self) -> None:
         def _do() -> None:

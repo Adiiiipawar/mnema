@@ -16,7 +16,7 @@ from collections.abc import AsyncIterator, Sequence
 
 import pytest
 
-from mnema.backends.base import BackendHit, BackendQuery, VectorBackend
+from mnema.backends.base import BackendHit, BackendQuery, Edge, EdgeDirection, VectorBackend
 from mnema.config import MnemaConfig
 from mnema.embeddings.base import EmbeddingProvider
 from mnema.models import Importance, MemoryRecord
@@ -73,6 +73,7 @@ class InMemoryBackend(VectorBackend):
     def __init__(self, dim: int = 64) -> None:
         self.dim = dim
         self._store: dict[str, tuple[MemoryRecord, list[float]]] = {}
+        self._edges_store: dict[tuple[str, str], Edge] = {}
 
     @staticmethod
     def _cosine(a: Sequence[float], b: Sequence[float]) -> float:
@@ -155,6 +156,35 @@ class InMemoryBackend(VectorBackend):
         b = {t.lower() for t in query_tags}
         inter = len(a & b)
         return inter / len(a | b) if inter else 0.0
+
+    async def add_edge(self, source_id: str, target_id: str, reason: str = "") -> None:
+        key = (source_id, target_id)
+        if key not in self._edges_store:
+            self._edges_store[key] = Edge(
+                source_id=source_id,
+                target_id=target_id,
+                reason=reason,
+                created_at=time.time(),
+            )
+
+    async def remove_edge(self, source_id: str, target_id: str) -> bool:
+        key = (source_id, target_id)
+        if key in self._edges_store:
+            del self._edges_store[key]
+            return True
+        return False
+
+    async def get_edges(
+        self, memory_id: str, direction: EdgeDirection = "both"
+    ) -> list[Edge]:
+        result: list[Edge] = []
+        for _key, edge in self._edges_store.items():
+            forward = edge.source_id == memory_id
+            backward = edge.target_id == memory_id
+            if direction == "forward" and forward or direction == "backward" and backward or direction == "both" and (forward or backward):
+                result.append(edge)
+        result.sort(key=lambda e: e.created_at, reverse=True)
+        return result
 
 
 # ---------------------------------------------------------------------------
